@@ -551,6 +551,8 @@ function onStateChange(state) {
     updateGroupInfo(state.groupState);
   }
 
+  updatePlayerVolume(state.volume, state.muted);
+
   // Update group volume from controller state
   controllerState = state.serverState?.controller ?? null;
   if (controllerState) {
@@ -891,10 +893,7 @@ async function connect() {
     // Start status update interval
     statusUpdateInterval = setInterval(updateStatusDisplay, 500);
 
-    // Sync volume UI with player
-    volumeSlider.value = player.volume;
-    volumeValue.textContent = `${player.volume}%`;
-    updateMuteIcon(player.muted);
+    updatePlayerVolume(player.volume, player.muted);
     correctionModeSelect.value = savedCorrectionMode;
     populatePreferredFormats();
   } catch (error) {
@@ -965,6 +964,12 @@ function updateVolume() {
   const volume = parseInt(volumeSlider.value, 10);
   volumeValue.textContent = `${volume}%`;
   player.setVolume(volume);
+}
+
+function updatePlayerVolume(volume, muted) {
+  volumeSlider.value = volume;
+  volumeValue.textContent = `${volume}%`;
+  updateMuteIcon(muted);
 }
 
 /**
