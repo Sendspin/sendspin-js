@@ -51,15 +51,20 @@ function validate(roles: ApplicationRole[]): void {
 }
 
 export class ApplicationRoles {
+  private roles: ApplicationRole[];
+  private builtIns: Set<ApplicationRole>;
   private active = new Map<ApplicationRole, Activation>();
   private serverHello: Record<string, unknown> = {};
   private connection = 0;
 
   constructor(
-    private roles: ApplicationRole[],
+    builtIns: ApplicationRole[],
+    appRoles: ApplicationRole[],
     private deps: ApplicationRoleDeps,
   ) {
-    validate(roles);
+    validate(appRoles);
+    this.roles = [...builtIns, ...appRoles];
+    this.builtIns = new Set(builtIns);
   }
 
   get supportedRoles(): string[] {
@@ -99,12 +104,13 @@ export class ApplicationRoles {
     return added;
   }
 
-  /** Deactivate every role without messaging the server, which is gone. */
+  /** Deactivate every role without messaging the server, and without calling built-in roles. */
   deactivateAll(): void {
     this.connection++;
     const roles = [...this.active.keys()];
     this.active.clear();
     for (const role of roles) {
+      if (this.builtIns.has(role)) continue;
       call(role, "onDeactivate", () => role.onDeactivate?.());
     }
   }
@@ -248,7 +254,7 @@ function call<T>(
   try {
     return fn();
   } catch (e) {
-    console.error(`Sendspin: application role ${role.id} ${hook} threw`, e);
+    console.error(`Sendspin: role ${role.id} ${hook} threw`, e);
     return undefined;
   }
 }

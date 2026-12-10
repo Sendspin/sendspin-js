@@ -269,6 +269,10 @@ describe("ProtocolHandler extra", () => {
       // 1 s after the mocked local now of 1 s.
       timeFilter.update(5_000_000, 500, 900_000);
       const handler = makeHandler();
+      dispatch(handler, {
+        type: "server/activate",
+        payload: { activities: [], active_roles: ["metadata@v1"] },
+      });
 
       dispatch(handler, {
         type: "server/state",
@@ -545,6 +549,21 @@ describe("ProtocolHandler extra", () => {
       ]);
       vi.advanceTimersByTime(1000);
       expect(Object.keys(stateManager.serverState)).toEqual(["controller"]);
+    });
+
+    it("ignores server/state metadata while metadata@v1 is inactive", () => {
+      const handler = makeHandler();
+      dispatch(handler, {
+        type: "server/activate",
+        payload: { activities: ["playback"], active_roles: ["controller@v1"] },
+      });
+
+      dispatch(handler, {
+        type: "server/state",
+        payload: { metadata: { timestamp: 0, title: "Late" } },
+      });
+
+      expect(stateManager.serverState.metadata).toBeUndefined();
     });
 
     it("resumes client/state and time sync under the kept roles after a refused activation", () => {

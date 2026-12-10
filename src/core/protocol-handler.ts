@@ -16,6 +16,7 @@ import type {
   ServerActivate,
   ServerMessage,
   ServerState,
+  ServerStateMetadata,
   ServerTime,
   StreamClear,
   StreamEnd,
@@ -126,13 +127,24 @@ export class ProtocolHandler {
     this.onVolumeCommand = config.onVolumeCommand;
     this.onDelayCommand = config.onDelayCommand;
     this.getExternalVolume = config.getExternalVolume;
-    this.roles = new ApplicationRoles(config.applicationRoles ?? [], {
-      sendControl: (msg, role) => sender.sendControl(msg, role),
-      sendBinary: (type, data, role) => sender.sendBinary(type, data, role),
-      sendState: () => this.sendStateUpdate(),
-      computeClientTime: (us) => timeFilter.computeClientTime(us),
-      computeServerTime: (us) => timeFilter.computeServerTime(us),
-    });
+    this.roles = new ApplicationRoles(
+      [
+        {
+          id: "metadata@v1",
+          onServerState: (metadata) =>
+            this.applyMetadata(metadata as ServerStateMetadata),
+          onDeactivate: () => this.stateManager.discardRoleState(["metadata"]),
+        },
+      ],
+      config.applicationRoles ?? [],
+      {
+        sendControl: (msg, role) => sender.sendControl(msg, role),
+        sendBinary: (type, data, role) => sender.sendBinary(type, data, role),
+        sendState: () => this.sendStateUpdate(),
+        computeClientTime: (us) => timeFilter.computeClientTime(us),
+        computeServerTime: (us) => timeFilter.computeServerTime(us),
+      },
+    );
     this.timeSyncManager = new TimeSyncManager(
       sender,
       stateManager,
@@ -297,17 +309,22 @@ export class ProtocolHandler {
     this.stateManager.clearStateUpdateInterval();
   }
 
+  private handleServerState(message: ServerState): void {
+    const update = { ...message.payload };
+    delete update.metadata;
+    this.stateManager.updateServerState(update);
+  }
+
   // Until the clock syncs, the filter has no estimate to translate the
   // metadata timestamp with, so the update is held until then.
-  private handleServerState(message: ServerState): void {
-    const { metadata } = message.payload;
+  private applyMetadata(metadata: ServerStateMetadata): void {
     let metadataDelayMs: number | null = 0;
     if (metadata) {
       metadataDelayMs = this.timeFilter.is_synchronized
         ? this.metadataDelayMs(metadata.timestamp)
         : null;
     }
-    this.stateManager.updateServerState(message.payload, metadataDelayMs);
+    this.stateManager.updateServerState({ metadata }, metadataDelayMs);
   }
 
   private metadataDelayMs(timestampUs: number): number {
@@ -441,7 +458,6 @@ export class ProtocolHandler {
         supported_roles: [
           "player@v1",
           "controller@v1",
-          "metadata@v1",
           ...this.roles.supportedRoles,
         ],
         supported_pair_methods: this.helloContext.pairMethods(),
