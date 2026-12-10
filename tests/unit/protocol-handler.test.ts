@@ -110,7 +110,7 @@ describe("ProtocolHandler", () => {
     streamHandler = makeStreamHandler();
     stateManager = new StateManager();
     onDelayCommand = vi.fn();
-    const sender: MessageSender = { sendControl: send };
+    const sender: MessageSender = { sendControl: send, sendBinary: vi.fn() };
     const timeFilter = { update: vi.fn() } as unknown as SendspinTimeFilter;
 
     handler = new ProtocolHandler(
@@ -121,6 +121,7 @@ describe("ProtocolHandler", () => {
       timeFilter,
       { onDelayCommand },
     );
+    activateRoles(["player@v1"]);
   });
 
   afterEach(() => {
@@ -128,11 +129,45 @@ describe("ProtocolHandler", () => {
     vi.useRealTimers();
   });
 
+  const activateRoles = (activeRoles: string[]): void =>
+    dispatch(handler, {
+      type: "server/activate",
+      payload: { activities: ["playback"], active_roles: activeRoles },
+    });
+
   describe("handleServerMessage routing", () => {
     it("ignores a JSON message with an unknown type", () => {
       dispatch(handler, { type: "server/bogus" });
       expect(streamHandler.handleBinaryMessage).not.toHaveBeenCalled();
       expect(streamHandler.handleStreamStart).not.toHaveBeenCalled();
+    });
+
+    it("passes binary type 4 to the player and drops other types", () => {
+      handler.handleBinaryMessage(Uint8Array.of(8, 1, 2), 0);
+      handler.handleBinaryMessage(Uint8Array.of(4, 1, 2), 0);
+
+      expect(streamHandler.handleBinaryMessage).toHaveBeenCalledOnce();
+      const [message] = streamHandler.handleBinaryMessage.mock.calls[0];
+      expect(new Uint8Array(message)).toEqual(Uint8Array.of(4, 1, 2));
+    });
+
+    it("ignores player objects and audio while player@v1 is inactive", () => {
+      activateRoles([]);
+
+      dispatch(handler, {
+        type: "stream/start",
+        payload: { server_transmitted: 0, player: PCM_STREAM },
+      });
+      dispatch(handler, {
+        type: "server/command",
+        payload: { player: { command: "volume", volume: 25 } },
+      });
+      handler.handleBinaryMessage(Uint8Array.of(4, 1, 2), 0);
+
+      expect(streamHandler.handleStreamStart).not.toHaveBeenCalled();
+      expect(stateManager.currentStreamFormat).toBeNull();
+      expect(stateManager.volume).not.toBe(25);
+      expect(streamHandler.handleBinaryMessage).not.toHaveBeenCalled();
     });
   });
 
@@ -240,7 +275,7 @@ describe("ProtocolHandler extra", () => {
     stateManager = new StateManager();
     onDelayCommand = vi.fn();
     onVolumeCommand = vi.fn();
-    sender = { sendControl: send };
+    sender = { sendControl: send, sendBinary: vi.fn() };
     helloContext = makeHelloContext();
     timeFilter = {
       update: vi.fn(),
@@ -269,6 +304,10 @@ describe("ProtocolHandler extra", () => {
       // 1 s after the mocked local now of 1 s.
       timeFilter.update(5_000_000, 500, 900_000);
       const handler = makeHandler();
+      dispatch(handler, {
+        type: "server/activate",
+        payload: { activities: [], active_roles: ["metadata@v1"] },
+      });
 
       dispatch(handler, {
         type: "server/state",
@@ -475,6 +514,20 @@ describe("ProtocolHandler extra", () => {
       expect(stateManager.isPlaying).toBe(false);
     });
 
+    it("keeps the player stream when the connection drops, so buffered audio drains", () => {
+      const handler = makeHandler();
+      activate(handler);
+      dispatch(handler, {
+        type: "stream/start",
+        payload: { player: PCM_STREAM },
+      });
+
+      handler.resetActivation();
+
+      expect(streamHandler.handleStreamEnd).not.toHaveBeenCalled();
+      expect(stateManager.isPlaying).toBe(true);
+    });
+
     it("starts a new stream on a new connection instead of updating the old one", () => {
       const handler = makeHandler();
       const streamStart = {
@@ -545,6 +598,45 @@ describe("ProtocolHandler extra", () => {
       ]);
       vi.advanceTimersByTime(1000);
       expect(Object.keys(stateManager.serverState)).toEqual(["controller"]);
+    });
+
+    it("sends no controller command from a callback while the activation removes the controller", () => {
+      stateManager = new StateManager(() =>
+        handler.sendCommand("pause", undefined),
+      );
+      const handler = makeHandler();
+      const roles = (activeRoles: string[]) =>
+        dispatch(handler, {
+          type: "server/activate",
+          payload: { activities: ["playback"], active_roles: activeRoles },
+        });
+      roles(["metadata@v1"]);
+      roles(["metadata@v1", "controller@v1"]);
+      stateManager.updateServerState({ metadata: { timestamp: 0 } });
+      send.mockClear();
+
+      roles([]);
+
+      expect(lastSent(send, "client/command")).toBeUndefined();
+    });
+
+    it("ignores server/state objects of inactive roles", () => {
+      const handler = makeHandler();
+      dispatch(handler, {
+        type: "server/activate",
+        payload: { activities: ["playback"], active_roles: [] },
+      });
+
+      dispatch(handler, {
+        type: "server/state",
+        payload: {
+          metadata: { timestamp: 0, title: "Late" },
+          controller: { supported_commands: ["play"], volume: 50 },
+          _example_display: { text: "hi" },
+        },
+      });
+
+      expect(stateManager.serverState).toEqual({});
     });
 
     it("resumes client/state and time sync under the kept roles after a refused activation", () => {
@@ -711,6 +803,25 @@ describe("ProtocolHandler extra", () => {
     });
 
     describe("hardware volume", () => {
+      it("keeps the commanded volume when a repeat activation follows a volume command", () => {
+        const handler = makeHandler({
+          useHardwareVolume: true,
+          getExternalVolume: () => ({ volume: 70, muted: false }),
+        });
+        activate(handler);
+        dispatch(handler, {
+          type: "server/command",
+          payload: { player: { command: "volume", volume: 20 } },
+        });
+
+        activate(handler);
+
+        const player = (
+          lastSent(send, "client/state")!.payload as Record<string, unknown>
+        ).player as Record<string, unknown>;
+        expect(player.volume).toBe(20);
+      });
+
       it("reads external volume when useHardwareVolume and no skipHardwareRead", () => {
         const getExternalVolume = vi.fn(() => ({ volume: 30, muted: true }));
         const handler = makeHandler({
@@ -821,6 +932,7 @@ describe("ProtocolHandler extra", () => {
 
     it("applies a volume command to state and notifies the stream handler", () => {
       const handler = makeHandler();
+      activate(handler);
       dispatch(handler, cmd({ command: "volume", volume: 25 }));
       expect(stateManager.volume).toBe(25);
       expect(streamHandler.handleVolumeUpdate).toHaveBeenCalled();
@@ -828,6 +940,7 @@ describe("ProtocolHandler extra", () => {
 
     it("calls onVolumeCommand with (volume, muted) when useHardwareVolume", () => {
       const handler = makeHandler({ useHardwareVolume: true, onVolumeCommand });
+      activate(handler);
       dispatch(handler, cmd({ command: "volume", volume: 60 }));
       expect(onVolumeCommand).toHaveBeenCalledWith(60, false);
     });
@@ -837,6 +950,7 @@ describe("ProtocolHandler extra", () => {
         useHardwareVolume: false,
         onVolumeCommand,
       });
+      activate(handler);
       dispatch(handler, cmd({ command: "volume", volume: 60 }));
       expect(onVolumeCommand).not.toHaveBeenCalled();
     });
@@ -884,6 +998,11 @@ describe("ProtocolHandler extra", () => {
 
     it("ends the stream when roles is omitted", () => {
       const handler = makeHandler();
+      activate(handler);
+      dispatch(handler, {
+        type: "stream/start",
+        payload: { server_transmitted: 0, player: PCM_STREAM },
+      });
       dispatch(handler, end({}));
       expect(streamHandler.handleStreamEnd).toHaveBeenCalledTimes(1);
       expect(stateManager.isPlaying).toBe(false);

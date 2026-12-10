@@ -53,7 +53,7 @@ describe("TimeSyncManager", () => {
 
     send = vi.fn();
     update = vi.fn();
-    const sender: MessageSender = { sendControl: send };
+    const sender: MessageSender = { sendControl: send, sendBinary: vi.fn() };
     const stateManager = {
       setTimeSyncInterval: vi.fn(),
       clearTimeSyncInterval: vi.fn(),
@@ -194,7 +194,7 @@ describe("TimeSyncManager extra", () => {
     update = vi.fn();
     setIntervalSpy = vi.fn();
 
-    const sender: MessageSender = { sendControl: send };
+    const sender: MessageSender = { sendControl: send, sendBinary: vi.fn() };
     const stateManager = {
       setTimeSyncInterval: setIntervalSpy,
       clearTimeSyncInterval: vi.fn(),
