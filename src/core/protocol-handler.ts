@@ -1,7 +1,7 @@
 import type { SendspinTimeFilter } from "./time-filter.js";
 import type {
   ApplicationRole,
-  ClientCommand,
+  ApplicationRoleSession,
   ClientGoodbye,
   ClientHello,
   ClientLeave,
@@ -15,7 +15,7 @@ import type {
   ServerCommand,
   ServerActivate,
   ServerMessage,
-  ServerState,
+  ServerStateController,
   ServerStateMetadata,
   ServerTime,
   StreamClear,
@@ -91,6 +91,7 @@ export class ProtocolHandler {
   private onDelayCommand?: (delayMs: number) => void;
   private getExternalVolume?: () => { volume: number; muted: boolean };
   private roles: ApplicationRoles;
+  private controllerSession: ApplicationRoleSession | null = null;
   private timeSyncManager: TimeSyncManager;
   private activated = false;
   private activeRoles: Set<string> | null = null;
@@ -129,6 +130,16 @@ export class ProtocolHandler {
     this.getExternalVolume = config.getExternalVolume;
     this.roles = new ApplicationRoles(
       [
+        {
+          id: "controller@v1",
+          onActivate: (session) => (this.controllerSession = session),
+          onServerState: (controller) =>
+            this.stateManager.updateServerState({
+              controller: controller as ServerStateController,
+            }),
+          onDeactivate: () =>
+            this.stateManager.discardRoleState(["controller"]),
+        },
         {
           id: "metadata@v1",
           onServerState: (metadata) =>
@@ -192,10 +203,6 @@ export class ProtocolHandler {
         this.handleServerCommand(message as ServerCommand);
         break;
 
-      case "server/state":
-        this.handleServerState(message as ServerState);
-        break;
-
       case "group/update":
         this.stateManager.updateGroupState((message as GroupUpdate).payload);
         break;
@@ -253,9 +260,6 @@ export class ProtocolHandler {
       ) {
         this.endPlayerStream();
       }
-      this.stateManager.discardRoleState(
-        removedRoles.map((role) => role.split("@")[0]),
-      );
       // A version swap can leave client/state unchanged, but the server still needs one.
       if (this.roles.applyActivation(nextRoles)) {
         this.lastSentState = null;
@@ -307,12 +311,6 @@ export class ProtocolHandler {
     }
     this.timeSyncManager.stop();
     this.stateManager.clearStateUpdateInterval();
-  }
-
-  private handleServerState(message: ServerState): void {
-    const update = { ...message.payload };
-    delete update.metadata;
-    this.stateManager.updateServerState(update);
   }
 
   // Until the clock syncs, the filter has no estimate to translate the
@@ -455,11 +453,7 @@ export class ProtocolHandler {
       type: "client/hello" as MessageType.CLIENT_HELLO,
       payload: {
         name: this.clientName,
-        supported_roles: [
-          "player@v1",
-          "controller@v1",
-          ...this.roles.supportedRoles,
-        ],
+        supported_roles: ["player@v1", ...this.roles.supportedRoles],
         supported_pair_methods: this.helloContext.pairMethods(),
         unpaired_access: { enabled: this.helloContext.unpairedAccess },
         device_info: {
@@ -580,7 +574,6 @@ export class ProtocolHandler {
     command: T,
     params: ControllerCommands[T],
   ): void {
-    if (!this.activeRoles?.has("controller@v1")) return;
     let fields = params as object;
     if (command === "volume") {
       const { volume } = params as ControllerCommands["volume"];
@@ -596,17 +589,6 @@ export class ProtocolHandler {
       const { offset_ms } = params as ControllerCommands["seek_relative"];
       fields = { offset_ms: Math.round(offset_ms) };
     }
-    this.sender.sendControl(
-      {
-        type: "client/command" as MessageType.CLIENT_COMMAND,
-        payload: {
-          controller: {
-            command,
-            ...fields,
-          },
-        },
-      } satisfies ClientCommand,
-      "controller@v1",
-    );
+    this.controllerSession?.sendCommand({ command, ...fields });
   }
 }

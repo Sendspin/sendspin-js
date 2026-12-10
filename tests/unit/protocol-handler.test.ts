@@ -551,19 +551,43 @@ describe("ProtocolHandler extra", () => {
       expect(Object.keys(stateManager.serverState)).toEqual(["controller"]);
     });
 
-    it("ignores server/state metadata while metadata@v1 is inactive", () => {
+    it("sends no controller command from a callback while the activation removes the controller", () => {
+      stateManager = new StateManager(() =>
+        handler.sendCommand("pause", undefined),
+      );
+      const handler = makeHandler();
+      const roles = (activeRoles: string[]) =>
+        dispatch(handler, {
+          type: "server/activate",
+          payload: { activities: ["playback"], active_roles: activeRoles },
+        });
+      roles(["metadata@v1"]);
+      roles(["metadata@v1", "controller@v1"]);
+      stateManager.updateServerState({ metadata: { timestamp: 0 } });
+      send.mockClear();
+
+      roles([]);
+
+      expect(lastSent(send, "client/command")).toBeUndefined();
+    });
+
+    it("ignores server/state objects of inactive roles", () => {
       const handler = makeHandler();
       dispatch(handler, {
         type: "server/activate",
-        payload: { activities: ["playback"], active_roles: ["controller@v1"] },
+        payload: { activities: ["playback"], active_roles: [] },
       });
 
       dispatch(handler, {
         type: "server/state",
-        payload: { metadata: { timestamp: 0, title: "Late" } },
+        payload: {
+          metadata: { timestamp: 0, title: "Late" },
+          controller: { supported_commands: ["play"], volume: 50 },
+          _example_display: { text: "hi" },
+        },
       });
 
-      expect(stateManager.serverState.metadata).toBeUndefined();
+      expect(stateManager.serverState).toEqual({});
     });
 
     it("resumes client/state and time sync under the kept roles after a refused activation", () => {

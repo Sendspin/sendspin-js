@@ -82,9 +82,12 @@ export class ApplicationRoles {
   /** Returns whether a role was added. */
   applyActivation(activeRoles: ReadonlySet<string>): boolean {
     const connection = this.connection;
-    for (const [role, activation] of this.active) {
-      if (activeRoles.has(role.id)) continue;
-      this.active.delete(role);
+    const removed = [...this.active].filter(
+      ([role]) => !activeRoles.has(role.id),
+    );
+    // Remove every role first, so no deactivation callback can use another removed role.
+    for (const [role] of removed) this.active.delete(role);
+    for (const [role, activation] of removed) {
       if (activation.clientStreamOpen) {
         this.deps.sendControl(clientStreamEnd(role), role.id);
       }
