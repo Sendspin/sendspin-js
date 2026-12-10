@@ -121,6 +121,7 @@ describe("ProtocolHandler", () => {
       timeFilter,
       { onDelayCommand },
     );
+    activateRoles(["player@v1"]);
   });
 
   afterEach(() => {
@@ -128,11 +129,45 @@ describe("ProtocolHandler", () => {
     vi.useRealTimers();
   });
 
+  const activateRoles = (activeRoles: string[]): void =>
+    dispatch(handler, {
+      type: "server/activate",
+      payload: { activities: ["playback"], active_roles: activeRoles },
+    });
+
   describe("handleServerMessage routing", () => {
     it("ignores a JSON message with an unknown type", () => {
       dispatch(handler, { type: "server/bogus" });
       expect(streamHandler.handleBinaryMessage).not.toHaveBeenCalled();
       expect(streamHandler.handleStreamStart).not.toHaveBeenCalled();
+    });
+
+    it("passes binary type 4 to the player and drops other types", () => {
+      handler.handleBinaryMessage(Uint8Array.of(8, 1, 2), 0);
+      handler.handleBinaryMessage(Uint8Array.of(4, 1, 2), 0);
+
+      expect(streamHandler.handleBinaryMessage).toHaveBeenCalledOnce();
+      const [message] = streamHandler.handleBinaryMessage.mock.calls[0];
+      expect(new Uint8Array(message)).toEqual(Uint8Array.of(4, 1, 2));
+    });
+
+    it("ignores player objects and audio while player@v1 is inactive", () => {
+      activateRoles([]);
+
+      dispatch(handler, {
+        type: "stream/start",
+        payload: { server_transmitted: 0, player: PCM_STREAM },
+      });
+      dispatch(handler, {
+        type: "server/command",
+        payload: { player: { command: "volume", volume: 25 } },
+      });
+      handler.handleBinaryMessage(Uint8Array.of(4, 1, 2), 0);
+
+      expect(streamHandler.handleStreamStart).not.toHaveBeenCalled();
+      expect(stateManager.currentStreamFormat).toBeNull();
+      expect(stateManager.volume).not.toBe(25);
+      expect(streamHandler.handleBinaryMessage).not.toHaveBeenCalled();
     });
   });
 
@@ -479,6 +514,20 @@ describe("ProtocolHandler extra", () => {
       expect(stateManager.isPlaying).toBe(false);
     });
 
+    it("keeps the player stream when the connection drops, so buffered audio drains", () => {
+      const handler = makeHandler();
+      activate(handler);
+      dispatch(handler, {
+        type: "stream/start",
+        payload: { player: PCM_STREAM },
+      });
+
+      handler.resetActivation();
+
+      expect(streamHandler.handleStreamEnd).not.toHaveBeenCalled();
+      expect(stateManager.isPlaying).toBe(true);
+    });
+
     it("starts a new stream on a new connection instead of updating the old one", () => {
       const handler = makeHandler();
       const streamStart = {
@@ -754,6 +803,25 @@ describe("ProtocolHandler extra", () => {
     });
 
     describe("hardware volume", () => {
+      it("keeps the commanded volume when a repeat activation follows a volume command", () => {
+        const handler = makeHandler({
+          useHardwareVolume: true,
+          getExternalVolume: () => ({ volume: 70, muted: false }),
+        });
+        activate(handler);
+        dispatch(handler, {
+          type: "server/command",
+          payload: { player: { command: "volume", volume: 20 } },
+        });
+
+        activate(handler);
+
+        const player = (
+          lastSent(send, "client/state")!.payload as Record<string, unknown>
+        ).player as Record<string, unknown>;
+        expect(player.volume).toBe(20);
+      });
+
       it("reads external volume when useHardwareVolume and no skipHardwareRead", () => {
         const getExternalVolume = vi.fn(() => ({ volume: 30, muted: true }));
         const handler = makeHandler({
@@ -864,6 +932,7 @@ describe("ProtocolHandler extra", () => {
 
     it("applies a volume command to state and notifies the stream handler", () => {
       const handler = makeHandler();
+      activate(handler);
       dispatch(handler, cmd({ command: "volume", volume: 25 }));
       expect(stateManager.volume).toBe(25);
       expect(streamHandler.handleVolumeUpdate).toHaveBeenCalled();
@@ -871,6 +940,7 @@ describe("ProtocolHandler extra", () => {
 
     it("calls onVolumeCommand with (volume, muted) when useHardwareVolume", () => {
       const handler = makeHandler({ useHardwareVolume: true, onVolumeCommand });
+      activate(handler);
       dispatch(handler, cmd({ command: "volume", volume: 60 }));
       expect(onVolumeCommand).toHaveBeenCalledWith(60, false);
     });
@@ -880,6 +950,7 @@ describe("ProtocolHandler extra", () => {
         useHardwareVolume: false,
         onVolumeCommand,
       });
+      activate(handler);
       dispatch(handler, cmd({ command: "volume", volume: 60 }));
       expect(onVolumeCommand).not.toHaveBeenCalled();
     });
@@ -927,6 +998,11 @@ describe("ProtocolHandler extra", () => {
 
     it("ends the stream when roles is omitted", () => {
       const handler = makeHandler();
+      activate(handler);
+      dispatch(handler, {
+        type: "stream/start",
+        payload: { server_transmitted: 0, player: PCM_STREAM },
+      });
       dispatch(handler, end({}));
       expect(streamHandler.handleStreamEnd).toHaveBeenCalledTimes(1);
       expect(stateManager.isPlaying).toBe(false);

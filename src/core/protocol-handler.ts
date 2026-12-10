@@ -18,9 +18,7 @@ import type {
   ServerStateController,
   ServerStateMetadata,
   ServerTime,
-  StreamClear,
-  StreamEnd,
-  StreamStart,
+  StreamFormat,
   SupportedFormat,
   SupportedPairMethods,
 } from "../types.js";
@@ -41,6 +39,10 @@ const DEFAULT_REQUIRED_LEAD_TIME_MS = 250;
 const DEFAULT_MIN_BUFFER_MS = 250;
 
 const PLAYER_COMMANDS = ["volume", "mute", "set_output_delay"] as const;
+const AUDIO_CHUNK_TYPE = 4;
+
+type ClientStatePlayer = NonNullable<ClientState["payload"]["player"]>;
+type PlayerCommand = ServerCommand["payload"]["player"];
 
 function toBufferMs(value: number, name: string): number {
   if (!isFinite(value) || value < 0) {
@@ -94,7 +96,8 @@ export class ProtocolHandler {
   private controllerSession: ApplicationRoleSession | null = null;
   private timeSyncManager: TimeSyncManager;
   private activated = false;
-  private activeRoles: Set<string> | null = null;
+  private newConnection = true;
+  private skipHardwareRead = false;
   private lastSentState: string | null = null;
 
   constructor(
@@ -129,24 +132,7 @@ export class ProtocolHandler {
     this.onDelayCommand = config.onDelayCommand;
     this.getExternalVolume = config.getExternalVolume;
     this.roles = new ApplicationRoles(
-      [
-        {
-          id: "controller@v1",
-          onActivate: (session) => (this.controllerSession = session),
-          onServerState: (controller) =>
-            this.stateManager.updateServerState({
-              controller: controller as ServerStateController,
-            }),
-          onDeactivate: () =>
-            this.stateManager.discardRoleState(["controller"]),
-        },
-        {
-          id: "metadata@v1",
-          onServerState: (metadata) =>
-            this.applyMetadata(metadata as ServerStateMetadata),
-          onDeactivate: () => this.stateManager.discardRoleState(["metadata"]),
-        },
-      ],
+      this.builtInRoles(),
       config.applicationRoles ?? [],
       {
         sendControl: (msg, role) => sender.sendControl(msg, role),
@@ -169,6 +155,57 @@ export class ProtocolHandler {
     );
   }
 
+  private builtInRoles(): ApplicationRole[] {
+    const playerSupport = () => this.playerSupport();
+    return [
+      {
+        id: "player@v1",
+        get support() {
+          return playerSupport();
+        },
+        binaryMessageIds: [AUDIO_CHUNK_TYPE],
+        getState: () => this.playerState(),
+        onStreamStart: (format) =>
+          this.handleStreamStart(format as StreamFormat),
+        onStreamClear: (_serverTransmittedUs, fromTimestampUs) =>
+          this.handleStreamClear(fromTimestampUs),
+        onStreamEnd: () => {
+          console.log("Sendspin: Stream ended");
+          this.endPlayerStream();
+        },
+        onServerCommand: (command) =>
+          this.handleServerCommand(command as PlayerCommand),
+        onBinaryMessage: (id, data) => {
+          // The decoder parses the whole message, type byte included.
+          const message = new Uint8Array(data.byteLength + 1);
+          message[0] = id;
+          message.set(data, 1);
+          this.streamHandler.handleBinaryMessage(message.buffer);
+        },
+        onDeactivate: () => {
+          if (this.stateManager.currentStreamFormat !== null) {
+            this.endPlayerStream();
+          }
+        },
+      },
+      {
+        id: "controller@v1",
+        onActivate: (session) => (this.controllerSession = session),
+        onServerState: (controller) =>
+          this.stateManager.updateServerState({
+            controller: controller as ServerStateController,
+          }),
+        onDeactivate: () => this.stateManager.discardRoleState(["controller"]),
+      },
+      {
+        id: "metadata@v1",
+        onServerState: (metadata) =>
+          this.applyMetadata(metadata as ServerStateMetadata),
+        onDeactivate: () => this.stateManager.discardRoleState(["metadata"]),
+      },
+    ];
+  }
+
   // Handle server messages
   handleServerMessage(message: ServerMessage, receivedAtUs: number): void {
     switch (message.type) {
@@ -187,22 +224,6 @@ export class ProtocolHandler {
         );
         break;
 
-      case "stream/start":
-        this.handleStreamStart(message as StreamStart);
-        break;
-
-      case "stream/clear":
-        this.handleStreamClear(message as StreamClear);
-        break;
-
-      case "stream/end":
-        this.handleStreamEnd(message as StreamEnd);
-        break;
-
-      case "server/command":
-        this.handleServerCommand(message as ServerCommand);
-        break;
-
       case "group/update":
         this.stateManager.updateGroupState((message as GroupUpdate).payload);
         break;
@@ -211,9 +232,7 @@ export class ProtocolHandler {
   }
 
   handleBinaryMessage(bytes: Uint8Array, receivedAtUs: number): void {
-    if (!this.roles.handleBinary(bytes, receivedAtUs)) {
-      this.streamHandler.handleBinaryMessage(bytes.buffer as ArrayBuffer);
-    }
+    this.roles.handleBinary(bytes, receivedAtUs);
   }
 
   // Handle server hello: reply with client/hello. client/state and time-sync
@@ -236,36 +255,22 @@ export class ProtocolHandler {
   }
 
   private applyActivation(activeRoles: string[] | undefined): void {
-    // Roles are unset only on a new connection, which starts without streams.
-    if (
-      this.activeRoles === null &&
-      this.stateManager.currentStreamFormat !== null
-    ) {
-      this.endPlayerStream();
+    if (this.newConnection) {
+      this.newConnection = false;
+      // A new connection starts without streams.
+      if (this.stateManager.currentStreamFormat !== null)
+        this.endPlayerStream();
     }
     let rolesChanged = false;
     if (activeRoles !== undefined) {
-      const nextRoles = new Set(activeRoles);
-      const removedRoles = [...(this.activeRoles ?? [])].filter(
-        (role) => !nextRoles.has(role),
+      const { changed, addedState } = this.roles.applyActivation(
+        new Set(activeRoles),
       );
-      rolesChanged =
-        this.activeRoles === null ||
-        removedRoles.length > 0 ||
-        nextRoles.size !== this.activeRoles.size;
-      this.activeRoles = nextRoles;
-      if (
-        removedRoles.includes("player@v1") &&
-        this.stateManager.currentStreamFormat !== null
-      ) {
-        this.endPlayerStream();
-      }
       // A version swap can leave client/state unchanged, but the server still needs one.
-      if (this.roles.applyActivation(nextRoles)) {
-        this.lastSentState = null;
-      }
+      if (addedState) this.lastSentState = null;
       // A role callback disconnected.
-      if (this.activeRoles !== nextRoles) return;
+      if (this.newConnection) return;
+      rolesChanged = changed;
     }
     if (this.activated) {
       if (rolesChanged) this.sendStateUpdate();
@@ -306,7 +311,7 @@ export class ProtocolHandler {
   resetActivation(preserveActiveRoles = false): void {
     this.activated = false;
     if (!preserveActiveRoles) {
-      this.activeRoles = null;
+      this.newConnection = true;
       this.roles.deactivateAll();
     }
     this.timeSyncManager.stop();
@@ -330,9 +335,7 @@ export class ProtocolHandler {
     return (localUs - performance.now() * 1000) / 1000;
   }
 
-  private handleStreamStart(message: StreamStart): void {
-    const format = message.payload.player;
-    if (!format) return;
+  private handleStreamStart(format: StreamFormat): void {
     const isFormatUpdate = this.stateManager.currentStreamFormat !== null;
 
     this.stateManager.currentStreamFormat = format;
@@ -359,25 +362,13 @@ export class ProtocolHandler {
     }
   }
 
-  private handleStreamClear(message: StreamClear): void {
-    const roles = message.payload.roles;
-    if (!roles || roles.includes("player")) {
-      const fromTimestampUs = message.payload.from_timestamp;
-      console.log(
-        fromTimestampUs === undefined
-          ? "Sendspin: Stream clear (seek)"
-          : `Sendspin: Stream clear from ${fromTimestampUs}`,
-      );
-      this.streamHandler.handleStreamClear(fromTimestampUs);
-    }
-  }
-
-  private handleStreamEnd(message: StreamEnd): void {
-    const roles = message.payload?.roles;
-    if (!roles || roles.includes("player")) {
-      console.log("Sendspin: Stream ended");
-      this.endPlayerStream();
-    }
+  private handleStreamClear(fromTimestampUs?: number): void {
+    console.log(
+      fromTimestampUs === undefined
+        ? "Sendspin: Stream clear (seek)"
+        : `Sendspin: Stream clear from ${fromTimestampUs}`,
+    );
+    this.streamHandler.handleStreamClear(fromTimestampUs);
   }
 
   private endPlayerStream(): void {
@@ -392,10 +383,7 @@ export class ProtocolHandler {
   }
 
   // Handle server commands
-  private handleServerCommand(message: ServerCommand): void {
-    const playerCommand = message.payload.player;
-    if (!playerCommand) return;
-
+  private handleServerCommand(playerCommand: PlayerCommand): void {
     switch (playerCommand.command) {
       case "volume":
         // Set volume command
@@ -446,25 +434,28 @@ export class ProtocolHandler {
     return this.advertisedFormats.map((format) => ({ ...format }));
   }
 
+  private playerSupport(): object {
+    const supportedFormats = this.supportedFormats;
+    return {
+      supported_formats: supportedFormats,
+      buffer_capacity:
+        this.bufferCapacity ?? getDefaultBufferCapacity(supportedFormats),
+    };
+  }
+
   // client_id and version live in client/init, not the hello.
   sendClientHello(): void {
-    const supportedFormats = this.supportedFormats;
     const hello: ClientHello = {
       type: "client/hello" as MessageType.CLIENT_HELLO,
       payload: {
         name: this.clientName,
-        supported_roles: ["player@v1", ...this.roles.supportedRoles],
+        supported_roles: this.roles.supportedRoles,
         supported_pair_methods: this.helloContext.pairMethods(),
         unpaired_access: { enabled: this.helloContext.unpairedAccess },
         device_info: {
           product_name: this.productName,
           manufacturer: this.manufacturer,
           software_version: this.softwareVersion,
-        },
-        "player@v1_support": {
-          supported_formats: supportedFormats,
-          buffer_capacity:
-            this.bufferCapacity ?? getDefaultBufferCapacity(supportedFormats),
         },
         ...this.roles.helloSupport,
       },
@@ -513,32 +504,14 @@ export class ProtocolHandler {
   sendStateUpdate(skipHardwareRead = false): void {
     if (!this.activated) return;
     // The time sync manager sends the held state once the clock first syncs.
-    if (this.activeRoles?.has("player@v1") && !this.timeFilter.is_synchronized)
+    if (this.roles.isActive("player") && !this.timeFilter.is_synchronized)
       return;
-    let volume = this.stateManager.volume;
-    let muted = this.stateManager.muted;
-    if (!skipHardwareRead && this.useHardwareVolume && this.getExternalVolume) {
-      const externalVol = this.getExternalVolume();
-      if (!Number.isNaN(externalVol.volume))
-        volume = clampVolume(externalVol.volume);
-      muted = externalVol.muted;
-    }
-
+    this.skipHardwareRead = skipHardwareRead;
     const payload: ClientState["payload"] = {
       available: true,
+      ...this.roles.clientStateObjects(),
     };
-    if (this.activeRoles?.has("player@v1")) {
-      payload.player = {
-        volume,
-        muted,
-        output_delay_ms: clampSyncDelayMs(this.streamHandler.getSyncDelayMs()),
-        required_lead_time_ms: this.requiredLeadTimeMs,
-        min_buffer_ms: this.minBufferMs,
-        supported_commands: [...PLAYER_COMMANDS],
-      };
-      if (this.formatPreference) payload.player.format = this.formatPreference;
-    }
-    Object.assign(payload, this.roles.clientStateObjects());
+    this.skipHardwareRead = false;
 
     const serialized = JSON.stringify(payload);
     if (serialized === this.lastSentState) return;
@@ -549,6 +522,31 @@ export class ProtocolHandler {
       payload,
     };
     this.sender.sendControl(message);
+  }
+
+  private playerState(): ClientStatePlayer {
+    let volume = this.stateManager.volume;
+    let muted = this.stateManager.muted;
+    if (
+      !this.skipHardwareRead &&
+      this.useHardwareVolume &&
+      this.getExternalVolume
+    ) {
+      const externalVol = this.getExternalVolume();
+      if (!Number.isNaN(externalVol.volume))
+        volume = clampVolume(externalVol.volume);
+      muted = externalVol.muted;
+    }
+    const state: ClientStatePlayer = {
+      volume,
+      muted,
+      output_delay_ms: clampSyncDelayMs(this.streamHandler.getSyncDelayMs()),
+      required_lead_time_ms: this.requiredLeadTimeMs,
+      min_buffer_ms: this.minBufferMs,
+      supported_commands: [...PLAYER_COMMANDS],
+    };
+    if (this.formatPreference) state.format = this.formatPreference;
+    return state;
   }
 
   // Send goodbye message before disconnecting

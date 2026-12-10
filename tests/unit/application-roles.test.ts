@@ -240,6 +240,19 @@ describe("application role activation", () => {
     expect(t.sent("client/time")).toHaveLength(0);
   });
 
+  it("still deactivates the other removed roles when one disconnects from onDeactivate", () => {
+    const first = makeRole(DISPLAY_V1, {
+      onDeactivate: () => t.core.disconnect(),
+    });
+    const second = makeRole("_example_light@v1", { binaryMessageIds: [] });
+    const t = track(setup([first, second]));
+    t.activate([DISPLAY_V1, "_example_light@v1"]);
+
+    t.activate([]);
+
+    expect(second.onDeactivate).toHaveBeenCalledTimes(1);
+  });
+
   it("skips the new version when the old one disconnects from onDeactivate", () => {
     const v1 = makeRole(DISPLAY_V1, {
       onDeactivate: () => t.core.disconnect(),
@@ -342,10 +355,10 @@ describe("application role messages", () => {
     const light = makeRole("_example_light@v1", { binaryMessageIds: [201] });
     const t = track(setup([display, light]));
     const playerBinary = vi.spyOn(t.core, "handleBinaryMessage");
-    t.activate([DISPLAY_V1, "_example_light@v1"]);
+    t.activate([DISPLAY_V1, "_example_light@v1", "player@v1"]);
 
     t.deliverBinary([200, 7, 8], 1234);
-    t.deliverBinary([4, 0, 0]);
+    t.deliverBinary([4, ...new Array(12).fill(0)]);
     t.activate(["_example_light@v1"]);
     t.deliverBinary([200, 9]);
 
