@@ -391,6 +391,15 @@ A role can also stream to the server with `startClientStream` and
 `endClientStream`. When the server removes a role whose stream to the server
 is open, the SDK ends that stream for it.
 
+An app can also add its own version of a built-in role (`player`,
+`controller` or `metadata`), such as `player@_experimental`. Its version
+starts with `_`, its support object goes under `player@_experimental_support`,
+and a custom player version may also use the player's binary message IDs
+(4-7). The SDK advertises it ahead of the built-in version, so a server that
+implements it activates it instead. While it is active, it receives that
+role's messages and the built-in version stays inactive, so the SDK's own
+handling of that role (such as `serverState.metadata` for `metadata`) stops.
+
 ## Local development
 
 ```

@@ -1,8 +1,12 @@
 import type { ApplicationRole, ApplicationRoleSession } from "../types.js";
 
-const ROLE_ID = /^_[^@]+@[^@]+$/;
+const ROLE_ID = /^([^@]+)@([^@]+)$/;
 const MIN_BINARY_ID = 192;
 const MAX_BINARY_ID = 255;
+// Binary message IDs a custom version of a built-in role shares with it.
+const BUILT_IN_BINARY_IDS: Record<string, [number, number]> = {
+  player: [4, 7],
+};
 const DEFAULT_CLEARED_FAMILIES = ["player", "visualizer"];
 const NO_CHANGE = { changed: false, addedState: false };
 
@@ -21,24 +25,42 @@ interface Activation {
 
 const familyOf = (id: string): string => id.split("@")[0];
 
-function validate(roles: ApplicationRole[]): void {
+function validate(
+  roles: ApplicationRole[],
+  builtInFamilies: ReadonlySet<string>,
+): void {
   const ids = new Set<string>();
   const binaryOwners = new Map<number, string>();
   for (const role of roles) {
-    if (!ROLE_ID.test(role.id)) {
+    const [, family, version] = ROLE_ID.exec(role.id) ?? [];
+    if (
+      !family ||
+      !(
+        family.startsWith("_") ||
+        (builtInFamilies.has(family) && version.startsWith("_"))
+      )
+    ) {
       throw new Error(
-        `Application role id ${JSON.stringify(role.id)} must start with "_" and end in "@<version>"`,
+        `Application role id ${JSON.stringify(role.id)} must be "_<name>@<version>", or "<built-in role>@_<version>" such as "player@_experimental"`,
       );
     }
     if (ids.has(role.id)) {
       throw new Error(`Application role ${role.id} is listed twice`);
     }
     ids.add(role.id);
-    const family = familyOf(role.id);
+    const builtInIds = BUILT_IN_BINARY_IDS[family];
     for (const id of role.binaryMessageIds ?? []) {
-      if (!Number.isInteger(id) || id < MIN_BINARY_ID || id > MAX_BINARY_ID) {
+      const inBuiltInRange =
+        builtInIds !== undefined && id >= builtInIds[0] && id <= builtInIds[1];
+      if (
+        !Number.isInteger(id) ||
+        !(inBuiltInRange || (id >= MIN_BINARY_ID && id <= MAX_BINARY_ID))
+      ) {
+        const ranges = builtInIds
+          ? `${builtInIds[0]}-${builtInIds[1]} and `
+          : "";
         throw new RangeError(
-          `Application role ${role.id} binary message ID ${id} is outside ${MIN_BINARY_ID}-${MAX_BINARY_ID}`,
+          `Application role ${role.id} binary message ID ${id} is outside ${ranges}${MIN_BINARY_ID}-${MAX_BINARY_ID}`,
         );
       }
       const owner = binaryOwners.get(id);
@@ -64,8 +86,16 @@ export class ApplicationRoles {
     appRoles: ApplicationRole[],
     private deps: ApplicationRoleDeps,
   ) {
-    validate(appRoles);
-    this.roles = [...builtIns, ...appRoles];
+    const builtInFamilies = new Set(builtIns.map((role) => familyOf(role.id)));
+    validate(appRoles, builtInFamilies);
+    const isBuiltInVersion = (role: ApplicationRole) =>
+      builtInFamilies.has(familyOf(role.id));
+    // Custom versions of built-in roles go first, so the server prefers them.
+    this.roles = [
+      ...appRoles.filter(isBuiltInVersion),
+      ...builtIns,
+      ...appRoles.filter((role) => !isBuiltInVersion(role)),
+    ];
     this.builtIns = new Set(builtIns);
   }
 
