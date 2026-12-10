@@ -1,5 +1,6 @@
 import type { SendspinTimeFilter } from "./time-filter.js";
 import type {
+  ApplicationRole,
   ClientCommand,
   ClientGoodbye,
   ClientHello,
@@ -30,7 +31,7 @@ import {
   getSupportedFormats,
 } from "./codec-support.js";
 import { clampSyncDelayMs } from "../sync-delay.js";
-import type { ApplicationRoles } from "./application-roles.js";
+import { ApplicationRoles } from "./application-roles.js";
 
 // Constants
 const STATE_UPDATE_INTERVAL = 5000; // 5 seconds
@@ -49,6 +50,7 @@ function toBufferMs(value: number, name: string): number {
 
 export interface MessageSender {
   sendControl(msg: object, role?: string): void;
+  sendBinary(type: number, data: Uint8Array, role: string): void;
 }
 
 export interface HelloContext {
@@ -69,7 +71,7 @@ export interface ProtocolHandlerConfig {
   onVolumeCommand?: (volume: number, muted: boolean) => void;
   onDelayCommand?: (delayMs: number) => void;
   getExternalVolume?: () => { volume: number; muted: boolean };
-  applicationRoles?: ApplicationRoles;
+  applicationRoles?: ApplicationRole[];
 }
 
 export class ProtocolHandler {
@@ -87,7 +89,7 @@ export class ProtocolHandler {
   private onVolumeCommand?: (volume: number, muted: boolean) => void;
   private onDelayCommand?: (delayMs: number) => void;
   private getExternalVolume?: () => { volume: number; muted: boolean };
-  private applicationRoles?: ApplicationRoles;
+  private roles: ApplicationRoles;
   private timeSyncManager: TimeSyncManager;
   private activated = false;
   private activeRoles: Set<string> | null = null;
@@ -124,7 +126,13 @@ export class ProtocolHandler {
     this.onVolumeCommand = config.onVolumeCommand;
     this.onDelayCommand = config.onDelayCommand;
     this.getExternalVolume = config.getExternalVolume;
-    this.applicationRoles = config.applicationRoles;
+    this.roles = new ApplicationRoles(config.applicationRoles ?? [], {
+      sendControl: (msg, role) => sender.sendControl(msg, role),
+      sendBinary: (type, data, role) => sender.sendBinary(type, data, role),
+      sendState: () => this.sendStateUpdate(),
+      computeClientTime: (us) => timeFilter.computeClientTime(us),
+      computeServerTime: (us) => timeFilter.computeServerTime(us),
+    });
     this.timeSyncManager = new TimeSyncManager(
       sender,
       stateManager,
@@ -180,6 +188,13 @@ export class ProtocolHandler {
         this.stateManager.updateGroupState((message as GroupUpdate).payload);
         break;
     }
+    this.roles.handleMessage(message);
+  }
+
+  handleBinaryMessage(bytes: Uint8Array, receivedAtUs: number): void {
+    if (!this.roles.handleBinary(bytes, receivedAtUs)) {
+      this.streamHandler.handleBinaryMessage(bytes.buffer as ArrayBuffer);
+    }
   }
 
   // Handle server hello: reply with client/hello. client/state and time-sync
@@ -230,7 +245,7 @@ export class ProtocolHandler {
         removedRoles.map((role) => role.split("@")[0]),
       );
       // A version swap can leave client/state unchanged, but the server still needs one.
-      if (this.applicationRoles?.applyActivation(nextRoles)) {
+      if (this.roles.applyActivation(nextRoles)) {
         this.lastSentState = null;
       }
       // A role callback disconnected.
@@ -276,7 +291,7 @@ export class ProtocolHandler {
     this.activated = false;
     if (!preserveActiveRoles) {
       this.activeRoles = null;
-      this.applicationRoles?.deactivateAll();
+      this.roles.deactivateAll();
     }
     this.timeSyncManager.stop();
     this.stateManager.clearStateUpdateInterval();
@@ -427,7 +442,7 @@ export class ProtocolHandler {
           "player@v1",
           "controller@v1",
           "metadata@v1",
-          ...(this.applicationRoles?.supportedRoles ?? []),
+          ...this.roles.supportedRoles,
         ],
         supported_pair_methods: this.helloContext.pairMethods(),
         unpaired_access: { enabled: this.helloContext.unpairedAccess },
@@ -441,7 +456,7 @@ export class ProtocolHandler {
           buffer_capacity:
             this.bufferCapacity ?? getDefaultBufferCapacity(supportedFormats),
         },
-        ...this.applicationRoles?.helloSupport,
+        ...this.roles.helloSupport,
       },
     };
     this.sender.sendControl(hello);
@@ -513,7 +528,7 @@ export class ProtocolHandler {
       };
       if (this.formatPreference) payload.player.format = this.formatPreference;
     }
-    Object.assign(payload, this.applicationRoles?.clientStateObjects());
+    Object.assign(payload, this.roles.clientStateObjects());
 
     const serialized = JSON.stringify(payload);
     if (serialized === this.lastSentState) return;

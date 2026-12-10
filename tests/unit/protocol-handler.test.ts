@@ -110,7 +110,7 @@ describe("ProtocolHandler", () => {
     streamHandler = makeStreamHandler();
     stateManager = new StateManager();
     onDelayCommand = vi.fn();
-    const sender: MessageSender = { sendControl: send };
+    const sender: MessageSender = { sendControl: send, sendBinary: vi.fn() };
     const timeFilter = { update: vi.fn() } as unknown as SendspinTimeFilter;
 
     handler = new ProtocolHandler(
@@ -240,7 +240,7 @@ describe("ProtocolHandler extra", () => {
     stateManager = new StateManager();
     onDelayCommand = vi.fn();
     onVolumeCommand = vi.fn();
-    sender = { sendControl: send };
+    sender = { sendControl: send, sendBinary: vi.fn() };
     helloContext = makeHelloContext();
     timeFilter = {
       update: vi.fn(),
