@@ -14,6 +14,13 @@ import type {
 
 const DISPLAY_V1 = "_example_display@v1";
 const DISPLAY_V2 = "_example_display@v2";
+const PLAYER_EXPERIMENTAL = "player@_experimental";
+const PCM_STREAM = {
+  codec: "pcm",
+  sample_rate: 48000,
+  channels: 2,
+  bit_depth: 16,
+};
 
 function makeRole(
   id: string,
@@ -86,6 +93,11 @@ describe("application role registration", () => {
   it.each([
     ["a name without a leading underscore", [{ id: "example@v1" }]],
     ["a name without a version", [{ id: "_example" }]],
+    ["a built-in role with a reserved version", [{ id: "player@v2" }]],
+    [
+      "a player binary ID in another role family",
+      [{ id: DISPLAY_V1, binaryMessageIds: [4] }],
+    ],
     ["the same role twice", [{ id: DISPLAY_V1 }, { id: DISPLAY_V1 }]],
     [
       "a binary ID outside 192-255",
@@ -123,6 +135,30 @@ describe("application role registration", () => {
     ]);
     expect(hello[`${DISPLAY_V2}_support`]).toEqual({ width: 64 });
     expect(`${DISPLAY_V1}_support` in hello).toBe(false);
+  });
+
+  it("advertises a custom version of a built-in role ahead of the built-in one", () => {
+    const { route, sent } = track(
+      setup([
+        makeRole(DISPLAY_V1),
+        makeRole(PLAYER_EXPERIMENTAL, {
+          support: { codecs: ["x"] },
+          binaryMessageIds: [4],
+        }),
+      ]),
+    );
+    route("server/hello", { name: "Server" });
+
+    const hello = sent("client/hello")[0][0].payload;
+    expect(hello.supported_roles).toEqual([
+      PLAYER_EXPERIMENTAL,
+      "player@v1",
+      "controller@v1",
+      "metadata@v1",
+      DISPLAY_V1,
+    ]);
+    expect(hello[`${PLAYER_EXPERIMENTAL}_support`]).toEqual({ codecs: ["x"] });
+    expect("player@v1_support" in hello).toBe(true);
   });
 });
 
@@ -369,6 +405,43 @@ describe("application role messages", () => {
     );
     expect(light.onBinaryMessage).not.toHaveBeenCalled();
     expect(playerBinary).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands player messages to a custom player version that replaces player@v1", () => {
+    const role = makeRole(PLAYER_EXPERIMENTAL, { binaryMessageIds: [4] });
+    const t = track(setup([role]));
+    const playerBinary = vi.spyOn(t.core, "handleBinaryMessage");
+    const stateManager = t.internals.stateManager;
+    t.activate(["player@v1"]);
+    t.route("stream/start", { server_transmitted: 0, player: PCM_STREAM });
+
+    t.activate([PLAYER_EXPERIMENTAL]);
+    expect(stateManager.currentStreamFormat).toBeNull();
+
+    t.route("stream/start", { server_transmitted: 10, player: PCM_STREAM });
+    const chunk = [4, ...new Array(12).fill(1)];
+    t.deliverBinary(chunk, 1234);
+    t.route("stream/clear", { server_transmitted: 20 });
+    t.route("server/command", { player: { command: "volume", volume: 5 } });
+
+    expect(role.onStreamStart).toHaveBeenCalledExactlyOnceWith(
+      PCM_STREAM,
+      false,
+      10,
+    );
+    expect(role.onBinaryMessage).toHaveBeenCalledExactlyOnceWith(
+      4,
+      Uint8Array.from(chunk.slice(1)),
+      1234,
+    );
+    expect(role.onStreamClear).toHaveBeenCalledExactlyOnceWith(20, undefined);
+    expect(role.onServerCommand).toHaveBeenCalledExactlyOnceWith({
+      command: "volume",
+      volume: 5,
+    });
+    expect(stateManager.currentStreamFormat).toBeNull();
+    expect(stateManager.volume).not.toBe(5);
+    expect(playerBinary).not.toHaveBeenCalled();
   });
 
   it("sends commands and binary messages under the role", () => {

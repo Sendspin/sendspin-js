@@ -575,14 +575,15 @@ export interface ReconnectConfig {
 
 /**
  * An application-specific role, advertised in client/hello after the built-in
- * roles. Callbacks are called as methods, so a class instance works.
+ * roles, or a custom version of a built-in role, advertised ahead of it.
+ * Callbacks are called as methods, so a class instance works.
  */
 export interface ApplicationRole {
-  /** Role name with an explicit version, starting with "_", such as "_example_display@v1". */
+  /** Role name with an explicit version, such as "_example_display@v1", or a built-in role with a "_" version, such as "player@_experimental". */
   id: string;
   /** Support object sent in client/hello under "<id>_support". */
   support?: object;
-  /** Binary message IDs (192-255) the role sends or receives. Versions of one family may share IDs, other families may not. */
+  /** Binary message IDs (192-255, plus 4-7 for a player version) the role sends or receives. Versions of one family may share IDs, other families may not. */
   binaryMessageIds?: number[];
   /** The role's client/state object, read for every client/state while the role is active. */
   getState?(): object;
