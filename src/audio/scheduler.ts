@@ -131,7 +131,8 @@ export class AudioScheduler {
     source: AudioBufferSourceNode;
     startTime: number;
     endTime: number;
-    buffer: AudioBuffer;
+    // Stream time covered from serverTime on.
+    durationSec: number;
     serverTime: number;
     generation: number;
     // The chunks as they arrived, to put back if the source is cut.
@@ -1089,7 +1090,7 @@ export class AudioScheduler {
         source,
         startTime: scheduleTime,
         endTime: scheduleTime + actualDuration,
-        buffer: chunk.buffer,
+        durationSec: chunk.buffer.duration,
         serverTime: chunk.serverTime,
         generation: chunk.generation,
         parts,
@@ -1174,8 +1175,7 @@ export class AudioScheduler {
     for (const entry of this.scheduledSources) {
       if (entry.serverTime > chunk.serverTime) continue;
       const coveredSec =
-        (entry.serverTime - chunk.serverTime) / 1_000_000 +
-        entry.buffer.duration;
+        (entry.serverTime - chunk.serverTime) / 1_000_000 + entry.durationSec;
       overlapSec = Math.max(
         overlapSec,
         entry.endTime - scheduleTime,
@@ -1249,6 +1249,35 @@ export class AudioScheduler {
     this.clockSource.reset();
   }
 
+  /**
+   * Stops a source after its last chunk timestamped before fromServerTimeUs.
+   * Returns false if none of that audio is left to play.
+   */
+  private trimSourceFrom(
+    entry: (typeof this.scheduledSources)[number],
+    fromServerTimeUs: number,
+  ): boolean {
+    const parts = entry.parts.filter(
+      (chunk) => chunk.serverTime < fromServerTimeUs,
+    );
+    if (parts.length === entry.parts.length) return true;
+    const durationSec = parts.reduce(
+      (totalSec, chunk) => totalSec + chunk.buffer.duration,
+      0,
+    );
+    // From the end, since the source can start partway into its first chunk.
+    const endTime =
+      entry.endTime -
+      (entry.durationSec - durationSec) / entry.source.playbackRate.value;
+    if (endTime <= Math.max(entry.startTime, this.audioContext!.currentTime))
+      return false;
+    entry.source.stop(endTime);
+    entry.endTime = endTime;
+    entry.durationSec = durationSec;
+    entry.parts = parts;
+    return true;
+  }
+
   /** Drops audio timestamped at or after fromServerTimeUs and keeps the timeline of the audio before it. */
   clearBuffersFrom(fromServerTimeUs: number): void {
     this.audioBufferQueue = this.audioBufferQueue.filter(
@@ -1256,7 +1285,10 @@ export class AudioScheduler {
     );
     const kept: typeof this.scheduledSources = [];
     for (const entry of this.scheduledSources) {
-      if (entry.serverTime < fromServerTimeUs) {
+      if (
+        entry.serverTime < fromServerTimeUs &&
+        this.trimSourceFrom(entry, fromServerTimeUs)
+      ) {
         kept.push(entry);
         continue;
       }
@@ -1277,7 +1309,7 @@ export class AudioScheduler {
     this.nextPlaybackTime -= this.nextScheduleTime - tail.endTime;
     this.nextScheduleTime = tail.endTime;
     this.lastScheduledServerTime =
-      tail.serverTime + tail.buffer.duration * 1_000_000;
+      tail.serverTime + tail.durationSec * 1_000_000;
   }
 
   // Leaves the AudioContext running, since a resumed one can play late or silent on Chromium for Android.

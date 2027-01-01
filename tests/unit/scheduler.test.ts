@@ -1110,6 +1110,7 @@ describe("AudioScheduler horizon / buffering", () => {
 
   describe("short chunks", () => {
     const FRAMES = 640; // 13.3ms, as Opus arrives in Chrome
+    const CHUNK_SEC = FRAMES / SAMPLE_RATE;
     const chunkAt = (base: number, i: number, generation = 0) => {
       const chunk = makeChunk(
         Math.round(base + (i * FRAMES * 1e6) / SAMPLE_RATE),
@@ -1203,6 +1204,96 @@ describe("AudioScheduler horizon / buffering", () => {
         h.scheduler.processAudioQueue();
         expect(h.ctx.startedSources.length).toBe(i + 1);
       }
+    });
+
+    it("stops a joined source where a clear lands inside it", () => {
+      const h = setup();
+      const base = nowUs() + 500_000;
+      push(h, base, 0, 10); // two sources of 5 chunks
+      h.scheduler.processAudioQueue();
+      const [a, b] = h.ctx.startedSources;
+
+      const from = chunkAt(base, 7).serverTimeUs;
+      h.state.clearStreamFrom(from);
+      h.scheduler.clearBuffersFrom(from);
+      expect(a.stopped).toBeNull();
+      expect(b.stopped).toBeCloseTo(b.started! + 2 * CHUNK_SEC, 6);
+
+      h.scheduler.handleDecodedChunk(
+        chunkAt(base, 7, h.state.streamGeneration),
+      );
+      h.scheduler.processAudioQueue();
+      expect(h.ctx.startedSources[2].started).toBeCloseTo(b.stopped!, 6);
+    });
+
+    it("keeps replaced audio on time over repeated clears", () => {
+      const h = setup({ correctionMode: "quality-local" });
+      const base = nowUs() + 500_000;
+      let from = 0;
+      const send = (to: number) => {
+        for (let i = from; i < to; i++)
+          h.scheduler.handleDecodedChunk(
+            chunkAt(base, i, h.state.streamGeneration),
+          );
+        h.scheduler.processAudioQueue();
+      };
+      send(50);
+      const start = h.ctx.startedSources[0].started!;
+
+      for (let n = 0; n < 4; n++) {
+        from += 7;
+        const fromUs = chunkAt(base, from).serverTimeUs;
+        h.state.clearStreamFrom(fromUs);
+        h.scheduler.clearBuffersFrom(fromUs);
+        const placed = h.ctx.startedSources.length;
+        send(from + 50);
+        expect(h.ctx.startedSources[placed].started).toBeCloseTo(
+          start + from * CHUNK_SEC,
+          5,
+        );
+      }
+    });
+
+    it("does not put cleared audio back on a later cutover", () => {
+      const h = setup();
+      const base = nowUs() + 500_000;
+      push(h, base, 0, 5);
+      h.scheduler.processAudioQueue();
+      const from = chunkAt(base, 2).serverTimeUs;
+      h.state.clearStreamFrom(from);
+      h.scheduler.clearBuffersFrom(from);
+
+      h.scheduler.setSyncDelay(1);
+      const last = h.ctx.startedSources.at(-1)!;
+      expect(last.stopped).toBeNull();
+      expect(last.buffer!.length).toBe(2 * FRAMES);
+    });
+
+    it("drops a source that has already played past the clear", () => {
+      const h = setup();
+      const base = nowUs();
+      push(h, base, 0, 5);
+      h.scheduler.processAudioQueue();
+      h.ctx.currentTime += 0.05;
+      nowMsValue += 50;
+
+      const from = chunkAt(base, 2).serverTimeUs;
+      h.state.clearStreamFrom(from);
+      h.scheduler.clearBuffersFrom(from);
+      expect(h.ctx.startedSources[0].stopped).toBeLessThanOrEqual(
+        h.ctx.currentTime,
+      );
+      expect(h.scheduler.measureBufferedPlaybackRunwaySec()).toBe(0);
+
+      // The next audio goes to its own time.
+      h.scheduler.handleDecodedChunk(
+        chunkAt(base, 9, h.state.streamGeneration),
+      );
+      h.scheduler.processAudioQueue();
+      expect(h.ctx.startedSources[1].started).toBeCloseTo(
+        h.ctx.startedSources[0].started! + 9 * CHUNK_SEC,
+        5,
+      );
     });
 
     it("does not join across a gap or a new stream", () => {
