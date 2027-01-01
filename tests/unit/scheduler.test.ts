@@ -882,7 +882,7 @@ describe("AudioScheduler replacing audio without losing any", () => {
     h.scheduler.processAudioQueue();
 
     const sources = played(h);
-    expect(sources).toHaveLength(10);
+    expect(sources.at(-1)!.end - sources[0].start).toBeCloseTo(0.499, 6);
     for (let i = 1; i < sources.length; i++) {
       expect(sources[i].start).toBeCloseTo(sources[i - 1].end, 6);
     }
@@ -1106,6 +1106,122 @@ describe("AudioScheduler horizon / buffering", () => {
     // scheduled total lands just under 20s (one 100ms chunk short).
     expect(scheduledDurationSec).toBeLessThan(25);
     expect(scheduledDurationSec).toBeGreaterThanOrEqual(19.5);
+  });
+
+  describe("short chunks", () => {
+    const FRAMES = 640; // 13.3ms, as Opus arrives in Chrome
+    const chunkAt = (base: number, i: number, generation = 0) => {
+      const chunk = makeChunk(
+        Math.round(base + (i * FRAMES * 1e6) / SAMPLE_RATE),
+        generation,
+        FRAMES,
+      );
+      chunk.samples.forEach((samples, ch) =>
+        samples.forEach((_, f) => {
+          samples[f] = (ch ? -1 : 1) * (i * FRAMES + f);
+        }),
+      );
+      return chunk;
+    };
+    const push = (h: Harness, base: number, from: number, to: number) => {
+      for (let i = from; i < to; i++)
+        h.scheduler.handleDecodedChunk(chunkAt(base, i));
+    };
+    /** Every sample handed to Web Audio, in order, checking the timing is gapless. */
+    const playedSamples = (ctx: FakeAudioContext, ch: number): number[] => {
+      let end = ctx.startedSources[0].started!;
+      return ctx.startedSources.flatMap((src) => {
+        expect(src.started).toBeCloseTo(end, 6);
+        end = src.started! + src.buffer!.duration;
+        return Array.from(src.buffer!.getChannelData(ch));
+      });
+    };
+
+    it("joins them so the full horizon needs few sources", () => {
+      const h = setup();
+      push(h, nowUs(), 0, 1875); // 25s
+      h.scheduler.processAudioQueue();
+
+      const sources = h.ctx.startedSources;
+      const scheduledSec = sources.reduce((s, x) => s + x.buffer!.duration, 0);
+      expect(scheduledSec).toBeGreaterThanOrEqual(19.9);
+      expect(sources.length).toBeLessThanOrEqual(313);
+    });
+
+    it("plays the same samples at the same times", () => {
+      const h = setup();
+      push(h, nowUs(), 0, 23); // leaves a part-filled source at the end
+      h.scheduler.processAudioQueue();
+
+      const expected = Array.from({ length: 23 * FRAMES }, (_, i) => i);
+      expect(h.ctx.startedSources[0].started).toBeCloseTo(h.ctx.currentTime, 6);
+      expect(playedSamples(h.ctx, 0)).toEqual(expected);
+      expect(playedSamples(h.ctx, 1).map((x) => -x + 0)).toEqual(expected);
+    });
+
+    it("waits to fill a source while enough audio is scheduled", () => {
+      const h = setup();
+      const base = nowUs();
+      push(h, base, 0, 750); // 10s, whole sources
+      h.scheduler.processAudioQueue();
+      const before = h.ctx.startedSources.length;
+
+      push(h, base, 750, 754);
+      h.scheduler.processAudioQueue();
+      expect(h.ctx.startedSources.length).toBe(before);
+
+      push(h, base, 754, 755);
+      h.scheduler.processAudioQueue();
+      expect(h.ctx.startedSources.length).toBe(before + 1);
+    });
+
+    it("plays a short tail when no more audio comes", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const h = setup();
+        push(h, nowUs(), 0, 752); // 10s and two chunks
+        h.scheduler.processAudioQueue();
+        const before = h.ctx.startedSources.length;
+
+        // The refill timer fires once 5s are left.
+        h.ctx.currentTime += 5.1;
+        nowMsValue += 5100;
+        vi.advanceTimersByTime(5200);
+
+        expect(h.ctx.startedSources.length).toBe(before + 1);
+        expect(playedSamples(h.ctx, 0)).toHaveLength(752 * FRAMES);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("places them straight away when little audio is scheduled", () => {
+      const h = setup();
+      const base = nowUs();
+      for (let i = 0; i < 4; i++) {
+        push(h, base + 200_000, i, i + 1);
+        h.scheduler.processAudioQueue();
+        expect(h.ctx.startedSources.length).toBe(i + 1);
+      }
+    });
+
+    it("does not join across a gap or a new stream", () => {
+      const h = setup();
+      const base = nowUs();
+      push(h, base, 0, 2);
+      // 10ms of silence from the server
+      push(h, base + 10_000, 2, 4);
+      h.state.clearStreamFrom(base + 1_000_000);
+      h.scheduler.handleDecodedChunk(chunkAt(base + 10_000, 4, 1));
+      h.scheduler.processAudioQueue();
+
+      const sources = h.ctx.startedSources;
+      expect(sources.map((s) => s.buffer!.length / FRAMES)).toEqual([2, 2, 1]);
+      expect(sources[1].started! - sources[0].started!).toBeCloseTo(
+        (2 * FRAMES) / SAMPLE_RATE + 0.01,
+        4,
+      );
+    });
   });
 
   it("measureBufferedPlaybackRunwaySec counts queued (unscheduled) audio", () => {

@@ -53,6 +53,10 @@ const SCHEDULE_HORIZON_PRECISE_SEC = 20;
 const SCHEDULE_HORIZON_GOOD_SEC = 8;
 const SCHEDULE_HORIZON_POOR_SEC = 4;
 const CAST_SCHEDULE_HORIZON_SEC = 1.5;
+// Every scheduled source costs the audio thread work on each render quantum,
+// even one that starts much later, so a long horizon of short chunks can
+// overload it. Shorter chunks are joined to at least this length.
+const MIN_SOURCE_DURATION_SEC = 0.064;
 const SCHEDULE_HORIZON_PRECISE_ERROR_MS = 2;
 const SCHEDULE_HORIZON_GOOD_ERROR_MS = 8;
 const SCHEDULE_REFILL_THRESHOLD_FRACTION = 0.5;
@@ -130,6 +134,8 @@ export class AudioScheduler {
     buffer: AudioBuffer;
     serverTime: number;
     generation: number;
+    // The chunks as they arrived, to put back if the source is cut.
+    parts: AudioBufferQueueItem[];
   }[] = [];
 
   private nextPlaybackTime: number = 0;
@@ -680,11 +686,7 @@ export class AudioScheduler {
       } catch {
         /* ignore */
       }
-      this.audioBufferQueue.push({
-        buffer: entry.buffer,
-        serverTime: entry.serverTime,
-        generation: entry.generation,
-      });
+      this.audioBufferQueue.push(...entry.parts);
       requeued++;
       cutCount++;
       return false;
@@ -907,7 +909,19 @@ export class AudioScheduler {
       )
         break;
 
-      const chunk = this.audioBufferQueue.shift()!;
+      const { count, isComplete } = this.findJoinableChunks();
+      // With enough audio placed, wait for the rest of a short source. The
+      // refill timer places it as it is if no more audio comes.
+      if (
+        !isComplete &&
+        this.nextPlaybackTime > 0 &&
+        scheduledAheadSec >
+          this.getScheduledRefillThresholdSec(targetScheduledHorizonSec)
+      )
+        break;
+
+      const parts = this.audioBufferQueue.splice(0, count);
+      const chunk = this.joinChunks(parts);
       let sourceBuffer = chunk.buffer;
       let playbackTime: number;
       let scheduleTime: number;
@@ -956,7 +970,7 @@ export class AudioScheduler {
             Math.abs(correctionErrorMs) > thresholds.resyncAboveMs &&
             canHardResync
           ) {
-            this.audioBufferQueue.unshift(chunk);
+            this.audioBufferQueue.unshift(...parts);
             this.performGuardedCutover("recorrection", {
               incrementResyncCount: true,
             });
@@ -1078,6 +1092,7 @@ export class AudioScheduler {
         buffer: chunk.buffer,
         serverTime: chunk.serverTime,
         generation: chunk.generation,
+        parts,
       };
       this.scheduledSources.push(scheduledEntry);
       source.onended = () => {
@@ -1092,6 +1107,58 @@ export class AudioScheduler {
     }
     this.scheduleQueueRefill(targetScheduledHorizonSec);
     this.emitStatusLog(nowMs);
+  }
+
+  /**
+   * How many chunks at the head of the queue to play from one source. Complete
+   * once they are long enough, or the next chunk can't be joined to them.
+   */
+  private findJoinableChunks(): { count: number; isComplete: boolean } {
+    const first = this.audioBufferQueue[0];
+    const { sampleRate, numberOfChannels } = first.buffer;
+    let frames = first.buffer.length;
+    let count = 1;
+    while (
+      count < this.audioBufferQueue.length &&
+      frames / sampleRate < MIN_SOURCE_DURATION_SEC
+    ) {
+      const next = this.audioBufferQueue[count];
+      const gapSec =
+        (next.serverTime - first.serverTime) / 1_000_000 - frames / sampleRate;
+      if (
+        next.generation !== first.generation ||
+        next.buffer.sampleRate !== sampleRate ||
+        next.buffer.numberOfChannels !== numberOfChannels ||
+        Math.round(gapSec * sampleRate) !== 0
+      )
+        return { count, isComplete: true };
+      frames += next.buffer.length;
+      count++;
+    }
+    return {
+      count,
+      isComplete: frames / sampleRate >= MIN_SOURCE_DURATION_SEC,
+    };
+  }
+
+  private joinChunks(chunks: AudioBufferQueueItem[]): AudioBufferQueueItem {
+    const [first] = chunks;
+    if (chunks.length === 1) return first;
+    const { sampleRate, numberOfChannels } = first.buffer;
+    const buffer = this.audioContext!.createBuffer(
+      numberOfChannels,
+      chunks.reduce((frames, chunk) => frames + chunk.buffer.length, 0),
+      sampleRate,
+    );
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      const joined = buffer.getChannelData(ch);
+      let offset = 0;
+      for (const chunk of chunks) {
+        joined.set(chunk.buffer.getChannelData(ch), offset);
+        offset += chunk.buffer.length;
+      }
+    }
+    return { ...first, buffer };
   }
 
   /**
