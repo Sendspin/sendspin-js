@@ -53,6 +53,10 @@ const SCHEDULE_HORIZON_PRECISE_SEC = 20;
 const SCHEDULE_HORIZON_GOOD_SEC = 8;
 const SCHEDULE_HORIZON_POOR_SEC = 4;
 const CAST_SCHEDULE_HORIZON_SEC = 1.5;
+// Every scheduled source costs the audio thread work on each render quantum,
+// even one that starts much later, so a long horizon of short chunks can
+// overload it. Shorter chunks are joined to at least this length.
+const MIN_SOURCE_DURATION_SEC = 0.064;
 const SCHEDULE_HORIZON_PRECISE_ERROR_MS = 2;
 const SCHEDULE_HORIZON_GOOD_ERROR_MS = 8;
 const SCHEDULE_REFILL_THRESHOLD_FRACTION = 0.5;
@@ -127,9 +131,12 @@ export class AudioScheduler {
     source: AudioBufferSourceNode;
     startTime: number;
     endTime: number;
-    buffer: AudioBuffer;
+    // Stream time covered from serverTime on.
+    durationSec: number;
     serverTime: number;
     generation: number;
+    // The chunks as they arrived, to put back if the source is cut.
+    parts: AudioBufferQueueItem[];
   }[] = [];
 
   private nextPlaybackTime: number = 0;
@@ -680,11 +687,7 @@ export class AudioScheduler {
       } catch {
         /* ignore */
       }
-      this.audioBufferQueue.push({
-        buffer: entry.buffer,
-        serverTime: entry.serverTime,
-        generation: entry.generation,
-      });
+      this.audioBufferQueue.push(...entry.parts);
       requeued++;
       cutCount++;
       return false;
@@ -907,7 +910,19 @@ export class AudioScheduler {
       )
         break;
 
-      const chunk = this.audioBufferQueue.shift()!;
+      const { count, isComplete } = this.findJoinableChunks();
+      // With enough audio placed, wait for the rest of a short source. The
+      // refill timer places it as it is if no more audio comes.
+      if (
+        !isComplete &&
+        this.nextPlaybackTime > 0 &&
+        scheduledAheadSec >
+          this.getScheduledRefillThresholdSec(targetScheduledHorizonSec)
+      )
+        break;
+
+      const parts = this.audioBufferQueue.splice(0, count);
+      const chunk = this.joinChunks(parts);
       let sourceBuffer = chunk.buffer;
       let playbackTime: number;
       let scheduleTime: number;
@@ -956,7 +971,7 @@ export class AudioScheduler {
             Math.abs(correctionErrorMs) > thresholds.resyncAboveMs &&
             canHardResync
           ) {
-            this.audioBufferQueue.unshift(chunk);
+            this.audioBufferQueue.unshift(...parts);
             this.performGuardedCutover("recorrection", {
               incrementResyncCount: true,
             });
@@ -1075,9 +1090,10 @@ export class AudioScheduler {
         source,
         startTime: scheduleTime,
         endTime: scheduleTime + actualDuration,
-        buffer: chunk.buffer,
+        durationSec: chunk.buffer.duration,
         serverTime: chunk.serverTime,
         generation: chunk.generation,
+        parts,
       };
       this.scheduledSources.push(scheduledEntry);
       source.onended = () => {
@@ -1095,6 +1111,58 @@ export class AudioScheduler {
   }
 
   /**
+   * How many chunks at the head of the queue to play from one source. Complete
+   * once they are long enough, or the next chunk can't be joined to them.
+   */
+  private findJoinableChunks(): { count: number; isComplete: boolean } {
+    const first = this.audioBufferQueue[0];
+    const { sampleRate, numberOfChannels } = first.buffer;
+    let frames = first.buffer.length;
+    let count = 1;
+    while (
+      count < this.audioBufferQueue.length &&
+      frames / sampleRate < MIN_SOURCE_DURATION_SEC
+    ) {
+      const next = this.audioBufferQueue[count];
+      const gapSec =
+        (next.serverTime - first.serverTime) / 1_000_000 - frames / sampleRate;
+      if (
+        next.generation !== first.generation ||
+        next.buffer.sampleRate !== sampleRate ||
+        next.buffer.numberOfChannels !== numberOfChannels ||
+        Math.round(gapSec * sampleRate) !== 0
+      )
+        return { count, isComplete: true };
+      frames += next.buffer.length;
+      count++;
+    }
+    return {
+      count,
+      isComplete: frames / sampleRate >= MIN_SOURCE_DURATION_SEC,
+    };
+  }
+
+  private joinChunks(chunks: AudioBufferQueueItem[]): AudioBufferQueueItem {
+    const [first] = chunks;
+    if (chunks.length === 1) return first;
+    const { sampleRate, numberOfChannels } = first.buffer;
+    const buffer = this.audioContext!.createBuffer(
+      numberOfChannels,
+      chunks.reduce((frames, chunk) => frames + chunk.buffer.length, 0),
+      sampleRate,
+    );
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      const joined = buffer.getChannelData(ch);
+      let offset = 0;
+      for (const chunk of chunks) {
+        joined.set(chunk.buffer.getChannelData(ch), offset);
+        offset += chunk.buffer.length;
+      }
+    }
+    return { ...first, buffer };
+  }
+
+  /**
    * How much of the chunk's start is over before the placed audio ahead of it
    * ends, or was already placed. Audio from later in the stream doesn't count.
    */
@@ -1107,8 +1175,7 @@ export class AudioScheduler {
     for (const entry of this.scheduledSources) {
       if (entry.serverTime > chunk.serverTime) continue;
       const coveredSec =
-        (entry.serverTime - chunk.serverTime) / 1_000_000 +
-        entry.buffer.duration;
+        (entry.serverTime - chunk.serverTime) / 1_000_000 + entry.durationSec;
       overlapSec = Math.max(
         overlapSec,
         entry.endTime - scheduleTime,
@@ -1182,6 +1249,35 @@ export class AudioScheduler {
     this.clockSource.reset();
   }
 
+  /**
+   * Stops a source after its last chunk timestamped before fromServerTimeUs.
+   * Returns false if none of that audio is left to play.
+   */
+  private trimSourceFrom(
+    entry: (typeof this.scheduledSources)[number],
+    fromServerTimeUs: number,
+  ): boolean {
+    const parts = entry.parts.filter(
+      (chunk) => chunk.serverTime < fromServerTimeUs,
+    );
+    if (parts.length === entry.parts.length) return true;
+    const durationSec = parts.reduce(
+      (totalSec, chunk) => totalSec + chunk.buffer.duration,
+      0,
+    );
+    // From the end, since the source can start partway into its first chunk.
+    const endTime =
+      entry.endTime -
+      (entry.durationSec - durationSec) / entry.source.playbackRate.value;
+    if (endTime <= Math.max(entry.startTime, this.audioContext!.currentTime))
+      return false;
+    entry.source.stop(endTime);
+    entry.endTime = endTime;
+    entry.durationSec = durationSec;
+    entry.parts = parts;
+    return true;
+  }
+
   /** Drops audio timestamped at or after fromServerTimeUs and keeps the timeline of the audio before it. */
   clearBuffersFrom(fromServerTimeUs: number): void {
     this.audioBufferQueue = this.audioBufferQueue.filter(
@@ -1189,7 +1285,10 @@ export class AudioScheduler {
     );
     const kept: typeof this.scheduledSources = [];
     for (const entry of this.scheduledSources) {
-      if (entry.serverTime < fromServerTimeUs) {
+      if (
+        entry.serverTime < fromServerTimeUs &&
+        this.trimSourceFrom(entry, fromServerTimeUs)
+      ) {
         kept.push(entry);
         continue;
       }
@@ -1210,7 +1309,7 @@ export class AudioScheduler {
     this.nextPlaybackTime -= this.nextScheduleTime - tail.endTime;
     this.nextScheduleTime = tail.endTime;
     this.lastScheduledServerTime =
-      tail.serverTime + tail.buffer.duration * 1_000_000;
+      tail.serverTime + tail.durationSec * 1_000_000;
   }
 
   // Leaves the AudioContext running, since a resumed one can play late or silent on Chromium for Android.
